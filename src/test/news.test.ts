@@ -1,238 +1,154 @@
-import Parser from "rss-parser";
+import { createServer, IncomingMessage, Server, ServerResponse } from "http";
+import { AddressInfo } from "net";
 
+import { parseRetryAfter } from "../http";
 import { fetchNews, getRSSFeed } from "../news";
 
-// Helper function to create a setTimeout mock that executes immediately
-function createMockSetTimeout(): jest.SpyInstance {
-  return jest.spyOn(global, "setTimeout").mockImplementation((callback) => {
-    // Call callback immediately for test
-    (callback as () => void)();
-    const mockTimeout: NodeJS.Timeout = {
-      ref: () => mockTimeout,
-      unref: () => mockTimeout,
-      hasRef: () => true,
-      refresh: () => mockTimeout,
-      [Symbol.toPrimitive]: () => 0,
-      [Symbol.dispose]: () => {},
-    };
-    return mockTimeout;
+type Handler = (req: IncomingMessage, res: ServerResponse) => void;
+
+const RSS = `<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Test</title>
+<item><title>Test</title><link>https://example.com/a</link><pubDate>Wed, 25 Nov 2026 10:00:00 GMT</pubDate></item>
+</channel></rss>`;
+
+// Fast retries so tests don't wait on real backoff
+const FAST = { baseDelayMs: 1, maxDelayMs: 20, timeoutMs: 1_000 };
+
+let server: Server;
+let baseUrl: string;
+let handler: Handler;
+let requests: number;
+
+beforeEach(async () => {
+  requests = 0;
+  server = createServer((req, res) => {
+    requests++;
+    handler(req, res);
   });
-}
+  // Like a CDN that never closes idle connections
+  server.keepAliveTimeout = 0;
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+afterEach(async () => {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+/** Responds with each status in turn, then 200 with `body`. */
+const respondWith =
+  (statuses: number[], body: string, headers: Record<string, string> = {}) =>
+  (_req: IncomingMessage, res: ServerResponse) => {
+    const status = statuses[requests - 1] ?? 200;
+    res.writeHead(status, status === 200 ? {} : headers);
+    // A large error body that the client must consume or discard
+    res.end(status === 200 ? body : "x".repeat(200_000));
+  };
+
+describe("getRSSFeed", () => {
+  it("parses a feed", async () => {
+    handler = respondWith([], RSS);
+    const result = await getRSSFeed(`${baseUrl}/rss`, FAST);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].title).toBe("Test");
+    expect(requests).toBe(1);
+  });
+
+  it("retries 429 and 5xx responses until it succeeds", async () => {
+    handler = respondWith([429, 503, 429], RSS);
+    const result = await getRSSFeed(`${baseUrl}/rss`, FAST);
+    expect(result.items).toHaveLength(1);
+    expect(requests).toBe(4);
+  });
+
+  it("gives up after the configured number of retries", async () => {
+    handler = respondWith([429, 429, 429, 429], RSS);
+    await expect(
+      getRSSFeed(`${baseUrl}/rss`, { ...FAST, retries: 2 }),
+    ).rejects.toThrow("429");
+    expect(requests).toBe(3);
+  });
+
+  it("does not retry other 4xx responses", async () => {
+    handler = respondWith([404], RSS);
+    await expect(getRSSFeed(`${baseUrl}/rss`, FAST)).rejects.toThrow("404");
+    expect(requests).toBe(1);
+  });
+
+  it("times out a request that never answers", async () => {
+    handler = () => {
+      /* never respond */
+    };
+    await expect(
+      getRSSFeed(`${baseUrl}/rss`, { ...FAST, timeoutMs: 100, retries: 1 }),
+    ).rejects.toThrow();
+    expect(requests).toBe(2);
+  });
+
+  it("does not leave the error response's connection open after a 429", async () => {
+    // Regression: rss-parser's parseURL never read or closed a non-2xx response,
+    // so its socket kept the process alive until the 6h job limit.
+    handler = respondWith([429], RSS);
+    await getRSSFeed(`${baseUrl}/rss`, FAST);
+    const open = await new Promise<number>((resolve, reject) =>
+      server.getConnections((err, count) =>
+        err ? reject(err) : resolve(count),
+      ),
+    );
+    // At most the one idle keep-alive socket from the successful request
+    expect(open).toBeLessThanOrEqual(1);
+  });
+});
 
 describe("fetchNews", () => {
-  it("should return empty array when URL returns 404", async () => {
-    // Test with a URL that should return 404
-    const result = await fetchNews("https://httpstat.us/404");
-    expect(result).toEqual([]);
+  const PAGE = `<html><body>
+    <div><a href="https://example.com/story"><h3>Story</h3></a><div>Summary</div></div>
+    <div><h3>No link</h3></div>
+  </body></html>`;
+
+  it("extracts articles and skips incomplete ones", async () => {
+    handler = respondWith([], PAGE);
+    const news = await fetchNews(`${baseUrl}/tech/2026-11-25`, FAST);
+    expect(news).toEqual([
+      { title: "Story", link: "https://example.com/story", content: "Summary" },
+    ]);
   });
 
-  it("should return empty array when URL is invalid", async () => {
-    // Test with an invalid URL
-    const result = await fetchNews(
-      "https://invalid-url-that-does-not-exist.invalid",
-    );
+  it("returns an empty array on 404 without retrying", async () => {
+    handler = respondWith([404], PAGE);
+    expect(await fetchNews(`${baseUrl}/tech/missing`, FAST)).toEqual([]);
+    expect(requests).toBe(1);
+  });
+
+  it("retries a 429 before giving up on the page", async () => {
+    handler = respondWith([429], PAGE);
+    const news = await fetchNews(`${baseUrl}/tech/2026-11-25`, FAST);
+    expect(news).toHaveLength(1);
+    expect(requests).toBe(2);
+  });
+
+  it("returns an empty array when the host can't be reached", async () => {
+    const result = await fetchNews("http://127.0.0.1:1/unreachable", {
+      ...FAST,
+      retries: 1,
+    });
     expect(result).toEqual([]);
   });
 });
 
-describe("getRSSFeed", () => {
-  let logSpy: jest.SpyInstance;
-
-  beforeEach(() => {
-    logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+describe("parseRetryAfter", () => {
+  it("reads seconds", () => {
+    expect(parseRetryAfter("30")).toBe(30_000);
   });
 
-  afterEach(() => {
-    logSpy.mockRestore();
-    jest.restoreAllMocks();
+  it("reads an HTTP date", () => {
+    const now = Date.parse("Wed, 25 Nov 2026 10:00:00 GMT");
+    expect(parseRetryAfter("Wed, 25 Nov 2026 10:00:20 GMT", now)).toBe(20_000);
   });
 
-  it("should handle successful RSS feed parsing", async () => {
-    // Mock parser to simulate successful parsing
-    const mockParser = {
-      parseURL: jest.fn().mockResolvedValue({ items: [{ title: "Test" }] }),
-    };
-    jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockImplementation(mockParser.parseURL);
-
-    const result = await getRSSFeed("https://example.com/rss");
-
-    expect(result).toEqual({ items: [{ title: "Test" }] });
-    expect(mockParser.parseURL).toHaveBeenCalledWith("https://example.com/rss");
-
-    jest.restoreAllMocks();
-  });
-
-  it("should retry on 429 errors up to 7 times total", async () => {
-    const error429 = new Error("Too Many Requests") as Error & {
-      response: { status: number; headers: Record<string, string> };
-    };
-    error429.response = {
-      status: 429,
-      headers: { "retry-after": "1" },
-    };
-
-    const mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockResolvedValueOnce({ items: [{ title: "Success after retries" }] });
-
-    const result = await getRSSFeed("https://example.com/rss");
-
-    expect(result).toEqual({ items: [{ title: "Success after retries" }] });
-    expect(mockParser).toHaveBeenCalledTimes(7);
-
-    jest.restoreAllMocks();
-  }, 10000); // 10 second timeout for this test
-
-  it("should fail after 7 attempts for 429 errors", async () => {
-    const error429 = new Error("Too Many Requests") as Error & {
-      response: { status: number; headers: Record<string, string> };
-    };
-    error429.response = {
-      status: 429,
-      headers: { "retry-after": "1" },
-    };
-
-    const mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValue(error429);
-
-    await expect(getRSSFeed("https://example.com/rss")).rejects.toThrow(
-      "Too Many Requests",
-    );
-    expect(mockParser).toHaveBeenCalledTimes(7);
-
-    jest.restoreAllMocks();
-  }, 10000); // 10 second timeout for this test
-
-  it("should succeed after failing 4 times and succeeding on 5th attempt", async () => {
-    const error429 = new Error("Too Many Requests") as Error & {
-      response: { status: number; headers: Record<string, string> };
-    };
-    error429.response = {
-      status: 429,
-      headers: { "retry-after": "1" },
-    };
-
-    const mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockResolvedValueOnce({ items: [{ title: "Success on 5th try" }] });
-
-    const result = await getRSSFeed("https://example.com/rss");
-
-    expect(result).toEqual({ items: [{ title: "Success on 5th try" }] });
-    expect(mockParser).toHaveBeenCalledTimes(5);
-
-    jest.restoreAllMocks();
-  }, 10000); // 10 second timeout for this test
-
-  it("should not retry on non-429 errors", async () => {
-    const error404 = new Error("Not Found") as Error & {
-      response: { status: number };
-    };
-    error404.response = { status: 404 };
-
-    const mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValue(error404);
-
-    await expect(getRSSFeed("https://example.com/rss")).rejects.toThrow(
-      "Not Found",
-    );
-    expect(mockParser).toHaveBeenCalledTimes(1);
-
-    jest.restoreAllMocks();
-  });
-
-  it("should use default 30 second delay when retry-after header is missing", async () => {
-    const error429 = new Error("Too Many Requests") as Error & {
-      response: { status: number; headers: Record<string, string> };
-    };
-    error429.response = {
-      status: 429,
-      headers: {},
-    };
-
-    // Mock Date.now and setTimeout to test delay
-    const setTimeoutSpy = jest
-      .spyOn(global, "setTimeout")
-      .mockImplementation((callback, delay) => {
-        expect(delay).toBe(30000); // Should be 30 seconds
-        // Call callback immediately for test
-        (callback as () => void)();
-        const mockTimeout: NodeJS.Timeout = {
-          ref: () => mockTimeout,
-          unref: () => mockTimeout,
-          hasRef: () => true,
-          refresh: () => mockTimeout,
-          [Symbol.toPrimitive]: () => 0,
-          [Symbol.dispose]: () => {},
-        };
-        return mockTimeout;
-      });
-
-    const _mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValueOnce(error429)
-      .mockResolvedValueOnce({ items: [{ title: "Success" }] });
-
-    const result = await getRSSFeed("https://example.com/rss");
-
-    expect(result).toEqual({ items: [{ title: "Success" }] });
-    expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 30000);
-
-    setTimeoutSpy.mockRestore();
-    jest.restoreAllMocks();
-  });
-
-  it("should retry on 429 errors with message only (no response object)", async () => {
-    // This simulates how rss-parser throws errors: just Error("Status code 429")
-    const error429 = new Error("Status code 429");
-
-    const setTimeoutSpy = createMockSetTimeout();
-
-    const mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValueOnce(error429)
-      .mockRejectedValueOnce(error429)
-      .mockResolvedValueOnce({ items: [{ title: "Success after retries" }] });
-
-    const result = await getRSSFeed("https://example.com/rss");
-
-    expect(result).toEqual({ items: [{ title: "Success after retries" }] });
-    expect(mockParser).toHaveBeenCalledTimes(3);
-
-    setTimeoutSpy.mockRestore();
-    jest.restoreAllMocks();
-  });
-
-  it("should fail after 7 attempts for 429 errors with message only", async () => {
-    // This simulates how rss-parser throws errors: just Error("Status code 429")
-    const error429 = new Error("Status code 429");
-
-    const setTimeoutSpy = createMockSetTimeout();
-
-    const mockParser = jest
-      .spyOn(Parser.prototype, "parseURL")
-      .mockRejectedValue(error429);
-
-    await expect(getRSSFeed("https://example.com/rss")).rejects.toThrow(
-      "Status code 429",
-    );
-    expect(mockParser).toHaveBeenCalledTimes(7);
-
-    setTimeoutSpy.mockRestore();
-    jest.restoreAllMocks();
+  it("ignores missing or invalid values", () => {
+    expect(parseRetryAfter(undefined)).toBeUndefined();
+    expect(parseRetryAfter("soon")).toBeUndefined();
   });
 });
