@@ -1,6 +1,7 @@
 import { writeFile } from "fs/promises";
 import xml from "xml";
 
+import { SITE_URL } from "./published";
 import { logger } from "./util";
 
 type Post = { title: string; date: string; content: string; link: string };
@@ -59,7 +60,7 @@ export const writeRssFeed = async (
           {
             "atom:link": {
               _attr: {
-                href: `https://bullrich.dev/tldr-rss/${feedName}.rss`,
+                href: `${SITE_URL}/${feedName}.rss`,
                 rel: "self",
                 type: "application/rss+xml",
               },
@@ -69,7 +70,7 @@ export const writeRssFeed = async (
             title: `TLDR ${feedName.toLocaleUpperCase()} Feed`,
           },
           {
-            link: "https://bullrich.dev/tldr-rss/",
+            link: `${SITE_URL}/`,
           },
           { description: "TLDR RSS Feed" },
           { language: "en-US" },

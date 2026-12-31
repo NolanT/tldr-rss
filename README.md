@@ -13,6 +13,7 @@ Because `TLDR` feed publishes only one article per day, but inside this article 
 ### Environment Variables
 
 - `MAX_DAYS` (optional): Maximum number of days in the past to fetch articles from. Defaults to 10 if not set.
+- `SITE_URL` (optional): Address where the feeds are published. It is used for the links inside each feed, and to reuse the published copy when a newsletter can't be downloaded. Defaults to the GitHub Pages address of the repository in `GITHUB_REPOSITORY` (`https://<owner>.github.io/<repo>`, set automatically in GitHub Actions), or `https://bullrich.dev/tldr-rss` outside of it. Set it if you use a custom domain.
 
 Example:
 ```bash
