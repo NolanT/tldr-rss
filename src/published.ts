@@ -1,6 +1,7 @@
 import Parser from "rss-parser";
 
 import { FetchOptions, fetchText } from "./http";
+import { isSponsored } from "./news";
 import { NewsWithDate } from "./types";
 import { logger } from "./util";
 
@@ -30,7 +31,7 @@ export const fetchPublishedPosts = async (
     );
     const posts: NewsWithDate[] = [];
     for (const { title, guid, content, isoDate } of items) {
-      if (title && guid && content && isoDate) {
+      if (title && guid && content && isoDate && !isSponsored(title)) {
         posts.push({ title, link: guid, content, date: isoDate });
       }
     }

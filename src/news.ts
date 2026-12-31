@@ -6,6 +6,10 @@ import { FetchOptions, fetchText } from "./http";
 import { News } from "./types";
 import { logger } from "./util";
 
+/** TLDR marks its ads by ending the title with "(Sponsor)". */
+export const isSponsored = (title: string): boolean =>
+  /\(sponsor(ed)?\)\s*$/i.test(title);
+
 export const getRSSFeed = async (
   feed: string,
   options?: FetchOptions,
@@ -44,6 +48,10 @@ export const fetchNews = async (
             content ?? "content"
           }`,
         );
+        continue;
+      }
+      if (isSponsored(title)) {
+        logger.debug(`Skipping sponsored article: ${title}`);
         continue;
       }
 

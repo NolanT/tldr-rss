@@ -2,7 +2,7 @@ import { createServer, IncomingMessage, Server, ServerResponse } from "http";
 import { AddressInfo } from "net";
 
 import { parseRetryAfter } from "../http";
-import { fetchNews, getRSSFeed } from "../news";
+import { fetchNews, getRSSFeed, isSponsored } from "../news";
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
@@ -115,6 +115,15 @@ describe("fetchNews", () => {
     ]);
   });
 
+  it("leaves out sponsored articles", async () => {
+    handler = respondWith(
+      [],
+      `<div><a href="https://example.com/ad"><h3>Buy this (Sponsor)</h3></a><div>Ad</div></div>${PAGE}`,
+    );
+    const news = await fetchNews(`${baseUrl}/tech/2026-11-25`, FAST);
+    expect(news.map(({ title }) => title)).toEqual(["Story"]);
+  });
+
   it("returns an empty array on 404 without retrying", async () => {
     handler = respondWith([404], PAGE);
     expect(await fetchNews(`${baseUrl}/tech/missing`, FAST)).toEqual([]);
@@ -134,6 +143,22 @@ describe("fetchNews", () => {
       retries: 1,
     });
     expect(result).toEqual([]);
+  });
+});
+
+describe("isSponsored", () => {
+  it.each(["Buy this (Sponsor)", "Buy this (sponsored) \n"])(
+    "matches %j",
+    (title) => {
+      expect(isSponsored(title)).toBe(true);
+    },
+  );
+
+  it.each([
+    "Sponsor a developer (5 minute read)",
+    "Why (Sponsor) labels matter (3 minute read)",
+  ])("keeps %j", (title) => {
+    expect(isSponsored(title)).toBe(false);
   });
 });
 

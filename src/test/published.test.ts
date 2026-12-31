@@ -63,6 +63,17 @@ describe("fetchPublishedPosts", () => {
     expect(await fetchPublishedPosts("data", siteUrl)).toEqual([]);
   });
 
+  it("leaves out sponsored articles", async () => {
+    const item = (title: string) =>
+      `<item><title>${title}</title><guid>https://example.com/a</guid><description>Text</description><pubDate>Mon, 21 Dec 2026 00:00:00 GMT</pubDate></item>`;
+    files["/tldr-rss/data.rss"] =
+      `<rss version="2.0"><channel>${item("Buy this (Sponsor)")}${item("Sponsor a developer (5 minute read)")}</channel></rss>`;
+    const posts = await fetchPublishedPosts("data", siteUrl);
+    expect(posts.map(({ title }) => title)).toEqual([
+      "Sponsor a developer (5 minute read)",
+    ]);
+  });
+
   it("returns nothing when there is no published copy", async () => {
     expect(await fetchPublishedPosts("data", siteUrl)).toEqual([]);
   });
