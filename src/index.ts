@@ -2,6 +2,7 @@ import { setFailed, summary } from "@actions/core";
 
 import { writeHtmlFeed } from "./html";
 import { fetchNews, getRSSFeed } from "./news";
+import { selectRecentItems } from "./recent";
 import { writeRssFeed } from "./rss";
 import { News } from "./types";
 import { logger } from "./util";
@@ -42,11 +43,7 @@ const fetchFeeds = async (): Promise<NewsWithDate[]> => {
     const rssNews = await getRSSFeed(feed);
 
     // Filter items by date before processing
-    const recentItems = rssNews.items.filter((item) => {
-      if (!item.isoDate) return false;
-      const itemDate = new Date(item.isoDate);
-      return itemDate >= cutoffDate;
-    });
+    const recentItems = selectRecentItems(rssNews.items, cutoffDate);
 
     logger.info(
       `Found ${rssNews.items.length} total items, ${recentItems.length} within the last ${MAX_DAYS} days`,
